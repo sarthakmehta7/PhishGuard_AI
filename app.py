@@ -4,7 +4,7 @@ Real ML + Real Live Checks (DNS, SSL, WHOIS, HTTP)
 Authors: Sarthak Mehta, Prajwal Kumar, Divyansh Yadav
 """
 
-import os, pickle, json, threading, logging, secrets, ipaddress
+import os, pickle, json, threading, logging, secrets, ipaddress, urllib.parse
 from dotenv import load_dotenv
 load_dotenv()
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from utils.analyzer import full_analysis, get_recommendations, FEATURE_COLS
 from utils.analyzer import _public_ips as _analyzer_public_ips
+import tldextract
 from database.db import (init_db, save_scan, get_recent_scans, get_stats,
                          get_user, get_user_by_email, get_user_by_id, get_all_users,
                          create_user, update_last_login,
@@ -49,6 +50,45 @@ META_PATH  = os.path.join(BASE, "models", "model_metadata.json")
 
 LABEL_MAP   = {0: "Safe", 1: "Suspicious", 2: "Phishing"}
 LABEL_CLASS = {0: "safe", 1: "suspicious", 2: "phishing"}
+
+
+def apply_live_validation_guard(label, probs, analysis):
+    """Prevent unavailable hosts from receiving a misleading safe verdict."""
+    if label == 0 and not analysis["dns"].get("resolves", False):
+        label = 1
+        probs = np.array([0.05, 0.90, 0.05])
+    return label, probs
+
+
+def validate_scan_url(value):
+    """Validate URL syntax before feature extraction or network analysis."""
+    candidate = value.strip()
+    if not candidate:
+        return False, "No URL provided."
+    if len(candidate) > 2048:
+        return False, "URL too long."
+
+    url = candidate if candidate.startswith(("http://", "https://")) else "https://" + candidate
+    parsed = urllib.parse.urlparse(url)
+    hostname = parsed.hostname
+    if parsed.scheme not in {"http", "https"} or not hostname:
+        return False, "Invalid URL input. Enter a domain such as example.com."
+
+    try:
+        ipaddress.ip_address(hostname)
+        return True, url
+    except ValueError:
+        pass
+
+    extracted = tldextract.extract(hostname)
+    labels = hostname.rstrip(".").split(".")
+    if len(labels) < 2 or not extracted.domain or not extracted.suffix:
+        return False, "Invalid URL input. Enter a complete domain such as example.com."
+    if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+           or not all(char.isalnum() or char == "-" for char in label)
+           for label in labels):
+        return False, "Invalid URL input. Check the domain format."
+    return True, url
 
 
 def _public_ips(hostname):
@@ -136,16 +176,14 @@ def scan():
         return jsonify({"error": "Model not loaded. Run python train_model.py first."}), 503
 
     data = request.get_json()
-    url  = (data or {}).get("url", "").strip()
-
-    if not url:
-        return jsonify({"error": "No URL provided."}), 400
-    if len(url) > 2048:
-        return jsonify({"error": "URL too long."}), 400
-
-    # Normalize
-    if not url.startswith(("http://","https://")):
-        url = "https://" + url
+    raw_url = (data or {}).get("url", "")
+    if not isinstance(raw_url, str):
+        return jsonify({"error": "Invalid URL input. Enter a domain such as example.com.",
+                        "error_type": "invalid_input"}), 400
+    valid, url_or_error = validate_scan_url(raw_url)
+    if not valid:
+        return jsonify({"error": url_or_error, "error_type": "invalid_input"}), 400
+    url = url_or_error
 
     # ── Full real analysis ────────────────────────────────────
     analysis = full_analysis(url)
@@ -160,6 +198,8 @@ def scan():
     if is_blacklisted(url):
         label  = 2
         probs  = np.array([0.0, 0.02, 0.98])
+    else:
+        label, probs = apply_live_validation_guard(label, probs, analysis)
 
     # Risk score (weighted combo)
     risk_score = round(min(probs[1] * 45 + probs[2] * 100, 99.9), 1)
@@ -257,6 +297,8 @@ def bulk_scan():
         probs = model.predict_proba(vec)[0]
         if is_blacklisted(url):
             label, probs = 2, np.array([0.0, 0.02, 0.98])
+        else:
+            label, probs = apply_live_validation_guard(label, probs, analysis)
         risk = round(min(probs[1] * 45 + probs[2] * 100, 99.9), 1)
         return {
             "url": url,

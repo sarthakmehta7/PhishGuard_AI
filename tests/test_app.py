@@ -42,6 +42,13 @@ def test_scan_rejects_long_url(client):
     assert response.status_code == 400
 
 
+def test_scan_rejects_incomplete_domain(client):
+    response = client.post("/scan", json={"url": "rvfevre"})
+    assert response.status_code == 400
+    assert response.get_json()["error_type"] == "invalid_input"
+    assert "Invalid URL input" in response.get_json()["error"]
+
+
 def test_bulk_scan_validates_shape(client):
     response = client.post("/api/bulk-scan", json={"urls": [123]})
     assert response.status_code == 400
